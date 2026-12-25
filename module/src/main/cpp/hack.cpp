@@ -1,7 +1,3 @@
-//
-// Created by Perfare on 2020/7/4.
-//
-
 #include "hack.h"
 #include "il2cpp_dump.h"
 #include "log.h"
@@ -16,18 +12,89 @@
 #include <sys/mman.h>
 #include <linux/unistd.h>
 #include <array>
+#include <string>
+
+static std::string g_dump_dir;
+static void *g_target_fn = nullptr;
+static uint32_t g_orig_insns[4] = {0};
+
+using open_image_t = void *(*)(char *data, uint32_t size, bool need_copy, int *error, bool force_copy, const char *name);
+
+static void restore_hook() {
+    if (!g_target_fn) return;
+    uintptr_t page = (uintptr_t)g_target_fn & ~(PAGE_SIZE - 1);
+    mprotect((void *)page, PAGE_SIZE * 2, PROT_READ | PROT_WRITE | PROT_EXEC);
+    memcpy(g_target_fn, g_orig_insns, sizeof(g_orig_insns));
+    __builtin___clear_cache((char *)g_target_fn, (char *)g_target_fn + sizeof(g_orig_insns));
+}
+
+static void install_hook();
+
+static void *hooked_il2cpp_image_open_from_data_with_name(char *data, uint32_t size, bool need_copy, int *error, bool force_copy, const char *name) {
+    if (data && size > 1024 && name) {
+        std::string fname = name;
+        size_t slash = fname.find_last_of("/\\");
+        if (slash != std::string::npos) fname = fname.substr(slash + 1);
+        if (fname.find(".dll") == std::string::npos) fname += ".dll";
+
+        char out_path[512];
+        snprintf(out_path, sizeof(out_path), "%s/dumped_%s", g_dump_dir.c_str(), fname.c_str());
+        FILE *fp = fopen(out_path, "wb");
+        if (fp) {
+            fwrite(data, 1, size, fp);
+            fclose(fp);
+            LOGI("Saved decrypted DLL: %s (%u bytes)", out_path, size);
+        }
+    }
+
+    restore_hook();
+    void *res = ((open_image_t)g_target_fn)(data, size, need_copy, error, force_copy, name);
+    install_hook();
+    return res;
+}
+
+static void install_hook() {
+#if defined(__aarch64__)
+    if (!g_target_fn) return;
+    uintptr_t page = (uintptr_t)g_target_fn & ~(PAGE_SIZE - 1);
+    mprotect((void *)page, PAGE_SIZE * 2, PROT_READ | PROT_WRITE | PROT_EXEC);
+    uint64_t target = (uint64_t)&hooked_il2cpp_image_open_from_data_with_name;
+    uint32_t patch[4] = {
+        0x58000050, // ldr x16, #8
+        0xd61f0200, // br x16
+        (uint32_t)(target & 0xFFFFFFFF),
+        (uint32_t)(target >> 32)
+    };
+    memcpy(g_target_fn, patch, sizeof(patch));
+    __builtin___clear_cache((char *)g_target_fn, (char *)g_target_fn + sizeof(patch));
+#endif
+}
 
 void hack_start(const char *game_data_dir) {
+    g_dump_dir = game_data_dir;
     bool load = false;
-    for (int i = 0; i < 10; i++) {
+    for (int i = 0; i < 20; i++) {
         void *handle = xdl_open("libil2cpp.so", 0);
         if (handle) {
             load = true;
+#if defined(__aarch64__)
+            g_target_fn = xdl_sym(handle, "il2cpp_image_open_from_data_with_name", nullptr);
+            if (g_target_fn) {
+                memcpy(g_orig_insns, g_target_fn, sizeof(g_orig_insns));
+                install_hook();
+                LOGI("Hooked il2cpp_image_open_from_data_with_name at %p", g_target_fn);
+            }
+#endif
+            // Ждём 15 сек, пока GameLauncher загрузит все Hotfix DLL через наш хук
+            sleep(15);
+            restore_hook();
+            g_target_fn = nullptr;
+
             il2cpp_api_init(handle);
             il2cpp_dump(game_data_dir);
             break;
         } else {
-            sleep(1);
+            usleep(200000);
         }
     }
     if (!load) {
@@ -61,24 +128,13 @@ std::string GetLibDir(JavaVM *vms) {
                         auto native_library_dir_jstring = (jstring) env->GetObjectField(
                                 application_info, native_library_dir_id);
                         auto path = env->GetStringUTFChars(native_library_dir_jstring, nullptr);
-                        LOGI("lib dir %s", path);
                         std::string lib_dir(path);
                         env->ReleaseStringUTFChars(native_library_dir_jstring, path);
                         return lib_dir;
-                    } else {
-                        LOGE("nativeLibraryDir not found");
                     }
-                } else {
-                    LOGE("getApplicationInfo not found");
                 }
-            } else {
-                LOGE("application class not found");
             }
-        } else {
-            LOGE("currentApplication not found");
         }
-    } else {
-        LOGE("ActivityThread not found");
     }
     return {};
 }
@@ -92,11 +148,8 @@ static std::string GetNativeBridgeLibrary() {
 struct NativeBridgeCallbacks {
     uint32_t version;
     void *initialize;
-
     void *(*loadLibrary)(const char *libpath, int flag);
-
     void *(*getTrampoline)(void *handle, const char *name, const char *shorty, uint32_t len);
-
     void *isSupported;
     void *getAppEnv;
     void *isCompatibleWith;
@@ -107,18 +160,14 @@ struct NativeBridgeCallbacks {
     void *initAnonymousNamespace;
     void *createNamespace;
     void *linkNamespaces;
-
     void *(*loadLibraryExt)(const char *libpath, int flag, void *ns);
 };
 
 bool NativeBridgeLoad(const char *game_data_dir, int api_level, void *data, size_t length) {
-    //TODO 等待houdini初始化
-    sleep(30);
+    sleep(5);
 
     auto libart = dlopen("libart.so", RTLD_NOW);
-    auto JNI_GetCreatedJavaVMs = (jint (*)(JavaVM **, jsize, jsize *)) dlsym(libart,
-                                                                             "JNI_GetCreatedJavaVMs");
-    LOGI("JNI_GetCreatedJavaVMs %p", JNI_GetCreatedJavaVMs);
+    auto JNI_GetCreatedJavaVMs = (jint (*)(JavaVM **, jsize, jsize *)) dlsym(libart, "JNI_GetCreatedJavaVMs");
     JavaVM *vms_buf[1];
     JavaVM *vms;
     jsize num_vms;
@@ -126,17 +175,12 @@ bool NativeBridgeLoad(const char *game_data_dir, int api_level, void *data, size
     if (status == JNI_OK && num_vms > 0) {
         vms = vms_buf[0];
     } else {
-        LOGE("GetCreatedJavaVMs error");
         return false;
     }
 
     auto lib_dir = GetLibDir(vms);
-    if (lib_dir.empty()) {
-        LOGE("GetLibDir error");
-        return false;
-    }
+    if (lib_dir.empty()) return false;
     if (lib_dir.find("/lib/x86") != std::string::npos) {
-        LOGI("no need NativeBridge");
         munmap(data, length);
         return false;
     }
@@ -144,17 +188,11 @@ bool NativeBridgeLoad(const char *game_data_dir, int api_level, void *data, size
     auto nb = dlopen("libhoudini.so", RTLD_NOW);
     if (!nb) {
         auto native_bridge = GetNativeBridgeLibrary();
-        LOGI("native bridge: %s", native_bridge.data());
         nb = dlopen(native_bridge.data(), RTLD_NOW);
     }
     if (nb) {
-        LOGI("nb %p", nb);
         auto callbacks = (NativeBridgeCallbacks *) dlsym(nb, "NativeBridgeItf");
         if (callbacks) {
-            LOGI("NativeBridgeLoadLibrary %p", callbacks->loadLibrary);
-            LOGI("NativeBridgeLoadLibraryExt %p", callbacks->loadLibraryExt);
-            LOGI("NativeBridgeGetTrampoline %p", callbacks->getTrampoline);
-
             int fd = syscall(__NR_memfd_create, "anon", MFD_CLOEXEC);
             ftruncate(fd, (off_t) length);
             void *mem = mmap(nullptr, length, PROT_WRITE, MAP_SHARED, fd, 0);
@@ -163,7 +201,6 @@ bool NativeBridgeLoad(const char *game_data_dir, int api_level, void *data, size
             munmap(data, length);
             char path[PATH_MAX];
             snprintf(path, PATH_MAX, "/proc/self/fd/%d", fd);
-            LOGI("arm path %s", path);
 
             void *arm_handle;
             if (api_level >= 26) {
@@ -172,11 +209,7 @@ bool NativeBridgeLoad(const char *game_data_dir, int api_level, void *data, size
                 arm_handle = callbacks->loadLibrary(path, RTLD_NOW);
             }
             if (arm_handle) {
-                LOGI("arm handle %p", arm_handle);
-                auto init = (void (*)(JavaVM *, void *)) callbacks->getTrampoline(arm_handle,
-                                                                                  "JNI_OnLoad",
-                                                                                  nullptr, 0);
-                LOGI("JNI_OnLoad %p", init);
+                auto init = (void (*)(JavaVM *, void *)) callbacks->getTrampoline(arm_handle, "JNI_OnLoad", nullptr, 0);
                 init(vms, (void *) game_data_dir);
                 return true;
             }
@@ -187,10 +220,7 @@ bool NativeBridgeLoad(const char *game_data_dir, int api_level, void *data, size
 }
 
 void hack_prepare(const char *game_data_dir, void *data, size_t length) {
-    LOGI("hack thread: %d", gettid());
     int api_level = android_get_device_api_level();
-    LOGI("api level: %d", api_level);
-
 #if defined(__i386__) || defined(__x86_64__)
     if (!NativeBridgeLoad(game_data_dir, api_level, data, length)) {
 #endif
@@ -201,12 +231,10 @@ void hack_prepare(const char *game_data_dir, void *data, size_t length) {
 }
 
 #if defined(__arm__) || defined(__aarch64__)
-
 JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) {
     auto game_data_dir = (const char *) reserved;
     std::thread hack_thread(hack_start, game_data_dir);
     hack_thread.detach();
     return JNI_VERSION_1_6;
 }
-
 #endif
